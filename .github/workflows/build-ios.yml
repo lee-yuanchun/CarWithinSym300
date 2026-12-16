@@ -1,0 +1,83 @@
+name: Build CarWithin HUSKY iOS IPA (unsigned)
+
+# 可选路线：不注册 Codemagic 时，直接用 GitHub Actions 的 macOS runner 出未签名 IPA。
+# 公共仓库免费；私有仓库会消耗 Actions 分钟数。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REF: 98a21ab9288b5f5bec28f3d5be730fecdfe8bb3a
+  PATCH_SHA256: b94e6141cb71472ca322b0f9a1c7466005cba1f068c512960353a659adbbef6e
+  MFI_SOURCE_IPA: https://github.com/xmz28/CarWithin/releases/download/v1.0.10/CarWithin-1.0.10-unsigned.ipa
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Verify patch
+        run: |
+          set -e
+          shasum -a 256 carwithin-husky.patch
+          echo "$PATCH_SHA256  carwithin-husky.patch" | shasum -a 256 -c -
+
+      - name: Fetch upstream and apply patch
+        run: |
+          set -e
+          mkdir upstream && cd upstream
+          git init -q
+          git remote add origin https://github.com/xmz28/CarWithin.git
+          git fetch --depth 1 origin "$UPSTREAM_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+          git apply --verbose ../carwithin-husky.patch
+
+      - name: Build unsigned app
+        run: |
+          set -e
+          cd upstream
+          xcodebuild \
+            -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package and inject MFi identity
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          curl -fsSL --retry 3 --retry-all-errors -o /tmp/mfi-source.ipa "$MFI_SOURCE_IPA"
+          rm -rf /tmp/mfi-src && mkdir -p /tmp/mfi-src
+          unzip -qq /tmp/mfi-source.ipa -d /tmp/mfi-src
+          for f in certificate.p7b leaf.cer private.x963; do
+            test -f "/tmp/mfi-src/Payload/TDSCarKit.app/$f"
+            cp "/tmp/mfi-src/Payload/TDSCarKit.app/$f" Payload/TDSCarKit.app/
+          done
+          mkdir -p dist
+          zip -qry dist/CarWithin-HUSKY-unsigned.ipa Payload
+          unzip -l dist/CarWithin-HUSKY-unsigned.ipa | grep -E "certificate.p7b|leaf.cer|private.x963"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-HUSKY-unsigned-ipa
+          path: dist/CarWithin-HUSKY-unsigned.ipa
+          retention-days: 30

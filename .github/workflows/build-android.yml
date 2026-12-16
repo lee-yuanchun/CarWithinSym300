@@ -1,0 +1,87 @@
+name: Build CarWithin HUSKY Android APK
+
+# 零本地环境：云端拉取上游 CarWithin，打上三阳 HUSKY 补丁，产出可安装的 debug APK。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'carwithin-husky.patch'
+      - '.github/workflows/build-android.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 合并后的代码基线：上游 2026-12-16 的 Android/iOS 1.2.0 主线
+  UPSTREAM_REF: 98a21ab9288b5f5bec28f3d5be730fecdfe8bb3a
+  PATCH_FILE: carwithin-husky.patch
+  PATCH_SHA256: b94e6141cb71472ca322b0f9a1c7466005cba1f068c512960353a659adbbef6e
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37
+        run: |
+          set -e
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-37" "build-tools;37.0.0"
+          sdkmanager --list_installed | grep -E "platforms;android-37|build-tools;37" || true
+
+      - name: Fetch upstream CarWithin
+        run: |
+          set -e
+          rm -rf upstream
+          mkdir upstream
+          cd upstream
+          git init -q
+          git remote add origin https://github.com/xmz28/CarWithin.git
+          git fetch -q --depth 1 origin "$UPSTREAM_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Verify and apply HUSKY patch
+        run: |
+          set -e
+          echo "$PATCH_SHA256  $PATCH_FILE" | sha256sum -c -
+          cd upstream
+          git apply --verbose "../$PATCH_FILE"
+          git diff --stat
+
+      - name: Build debug APK
+        run: |
+          set -e
+          cd upstream/android
+          ./gradlew --no-daemon assembleDebug --stacktrace
+
+      - name: Rename and checksum APK
+        run: |
+          set -e
+          mkdir -p dist
+          cp upstream/android/app/build/outputs/apk/debug/app-debug.apk dist/CarWithin-HUSKY-debug.apk
+          sha256sum dist/CarWithin-HUSKY-debug.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-HUSKY-debug-apk
+          path: dist/CarWithin-HUSKY-debug.apk
+          retention-days: 30
