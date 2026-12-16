@@ -19,7 +19,7 @@ env:
   # 合并后的代码基线：上游 2026-12-16 的 Android/iOS 1.2.0 主线
   UPSTREAM_REF: 98a21ab9288b5f5bec28f3d5be730fecdfe8bb3a
   PATCH_FILE: carwithin-husky.patch
-  PATCH_SHA256: b94e6141cb71472ca322b0f9a1c7466005cba1f068c512960353a659adbbef6e
+  PATCH_SHA256: 86c8c3d587a7ca979c808a0ce163fd506149ecc05daaadb677f60e8a4e2fc0f7
 
 jobs:
   build:
