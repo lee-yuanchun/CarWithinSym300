@@ -1,5 +1,138 @@
+diff --git a/App/CfmotoOutput.swift b/App/CfmotoOutput.swift
+index 34e33b1..fb8501a 100644
+--- a/App/CfmotoOutput.swift
++++ b/App/CfmotoOutput.swift
+@@ -1,3 +1,4 @@
++import Accelerate
+ import CoreImage
+ import Foundation
+ import VideoToolbox
+@@ -120,8 +121,8 @@ final class CfmotoOutput {
+         private var connection: PxcConnection?
+         private var decoder: TailingH264Decoder?
+         private var encoder: H264Encoder?
+-        private var scaledBuffer: CVPixelBuffer?
+-        private var scaledBufferSize = (0, 0)
++        private var fittedPool: CVPixelBufferPool?
++        private var fittedDimensions: (width: Int, height: Int)?
+         private let testPattern: Bool
+         private var testPatternBuffer: CVPixelBuffer?
+         private var parameters = VideoParameterSets(codec: .h264)
+@@ -728,22 +729,87 @@ final class CfmotoOutput {
+             return true
+         }
+ 
++        /// 把 CarPlay 解码帧缩放成仪表协商的编码尺寸。
++        ///
++        /// 正常路径（如 1600×704 超采样 → 800×352）宽高比一致，直接用 Accelerate
++        /// vImage 做半分辨率缩放，目标 buffer 从 CVPixelBufferPool 复用。
++        /// 旧实现每帧走 `useSoftwareRenderer` 的 CIContext（两次 transform + 黑底合成），
++        /// 30 FPS 下会占满 CPU 造成掉帧，因此对齐 EylinkOutput 改为 vImage + 池化。
+         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
+             let width = encodeWidth, height = encodeHeight
+-            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+-            let buffer: CVPixelBuffer
+-            if let existing = scaledBuffer, scaledBufferSize == (width, height) {
+-                buffer = existing
+-            } else {
+-                var created: CVPixelBuffer?
+-                let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+-                                                 [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &created)
+-                guard status == kCVReturnSuccess, let created else {
+-                    throw ConfigurationError("无法分配\(profile.label)缩放画面（\(status)）")
+-                }
+-                scaledBuffer = created
+-                scaledBufferSize = (width, height)
+-                buffer = created
++            let sourceWidth = CVPixelBufferGetWidth(image)
++            let sourceHeight = CVPixelBufferGetHeight(image)
++            if sourceWidth == width, sourceHeight == height { return image }
++            let sourceAspect = Double(sourceWidth) / Double(max(1, sourceHeight))
++            let targetAspect = Double(width) / Double(max(1, height))
++            if abs(sourceAspect - targetAspect) / targetAspect > 0.01 {
++                // 宽高比不一致（例如 CarPlay 拒绝画布后回落到其他尺寸）：
++                // 仍用 CoreImage 做等比缩放 + 黑边兜底，保证画面不变形。
++                return try fittedImageCompat(image, width: width, height: height)
++            }
++            let pool = try fittedBufferPool(width: width, height: height)
++            var destination: CVPixelBuffer?
++            let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destination)
++            guard poolStatus == kCVReturnSuccess, let destination else {
++                throw ConfigurationError("无法分配\(profile.label)缩放画面（\(poolStatus)）")
++            }
++            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else {
++                throw ConfigurationError("无法锁定\(profile.label)源画面")
++            }
++            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
++            guard CVPixelBufferLockBaseAddress(destination, []) == kCVReturnSuccess else {
++                throw ConfigurationError("无法锁定\(profile.label)缩放画面")
++            }
++            defer { CVPixelBufferUnlockBaseAddress(destination, []) }
++            guard let sourceBase = CVPixelBufferGetBaseAddress(image),
++                  let destinationBase = CVPixelBufferGetBaseAddress(destination) else {
++                throw ConfigurationError("无法访问\(profile.label)缩放画面")
++            }
++            var sourceBuffer = vImage_Buffer(data: sourceBase,
++                                             height: vImagePixelCount(sourceHeight),
++                                             width: vImagePixelCount(sourceWidth),
++                                             rowBytes: CVPixelBufferGetBytesPerRow(image))
++            var destinationBuffer = vImage_Buffer(data: destinationBase,
++                                                  height: vImagePixelCount(height),
++                                                  width: vImagePixelCount(width),
++                                                  rowBytes: CVPixelBufferGetBytesPerRow(destination))
++            let scaleStatus = vImageScale_ARGB8888(&sourceBuffer, &destinationBuffer, nil,
++                                                    vImage_Flags(kvImageHighQualityResampling))
++            guard scaleStatus == kvImageNoError else {
++                throw ConfigurationError("\(profile.label)缩放失败（\(scaleStatus)）")
++            }
++            return destination
++        }
++
++        private func fittedBufferPool(width: Int, height: Int) throws -> CVPixelBufferPool {
++            if let pool = fittedPool, let dimensions = fittedDimensions,
++               dimensions.width == width, dimensions.height == height {
++                return pool
++            }
++            let attributes: [CFString: Any] = [
++                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
++                kCVPixelBufferWidthKey: width,
++                kCVPixelBufferHeightKey: height,
++                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
++                kCVPixelBufferPoolMinimumBufferCountKey: 3,
++            ]
++            var pool: CVPixelBufferPool?
++            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &pool)
++            guard status == kCVReturnSuccess, let pool else {
++                throw ConfigurationError("无法创建\(profile.label)缩放缓冲池（\(status)）")
++            }
++            fittedPool = pool
++            fittedDimensions = (width: width, height: height)
++            return pool
++        }
++
++        /// 仅当 CarPlay 画布与仪表协商尺寸宽高比不一致时使用的兜底路径。
++        private func fittedImageCompat(_ image: CVPixelBuffer, width: Int, height: Int) throws -> CVPixelBuffer {
++            var buffer: CVPixelBuffer?
++            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
++                                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
++            guard status == kCVReturnSuccess, let buffer else {
++                throw ConfigurationError("无法分配\(profile.label)缩放画面（\(status)）")
+             }
+             let source = CIImage(cvPixelBuffer: image)
+             let fit = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
+@@ -789,8 +855,8 @@ final class CfmotoOutput {
+             decoder = nil
+             encoder?.invalidate()
+             encoder = nil
+-            scaledBuffer = nil
+-            scaledBufferSize = (0, 0)
++            fittedPool = nil
++            fittedDimensions = nil
+             latest = nil
+         }
+     }
 diff --git a/App/MotorcycleProfile.swift b/App/MotorcycleProfile.swift
-index 5b90d64..c8de433 100644
+index 5b90d64..a771d36 100644
 --- a/App/MotorcycleProfile.swift
 +++ b/App/MotorcycleProfile.swift
 @@ -14,6 +14,7 @@ enum MotorcycleProfile: String, CaseIterable {
@@ -20,23 +153,25 @@ index 5b90d64..c8de433 100644
          return CWL(names[self]!)
      }
      var isExperimental: Bool {
-@@ -112,6 +114,7 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -112,6 +114,8 @@ enum MotorcycleProfile: String, CaseIterable {
          if self == .cfmoto800MTX { return 672 }
          if self == .wuyangNWG150 || self == .nwt150Pro2025 { return 1024 }
          if self == .ufr150vvl { return 800 }
-+        if self == .symHusky150 || self == .symHusky300 { return 800 }
++        if self == .symHusky150 { return 800 }
++        if self == .symHusky300 { return 1600 }
          if self == .kove800XHard { return 592 }
          if self == .shouqu5JPEG { return 800 }
          if let shouquVideoSize { return shouquVideoSize.width }
-@@ -130,6 +133,7 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -130,6 +134,8 @@ enum MotorcycleProfile: String, CaseIterable {
          if self == .wuyangNWG150 { return 600 }
          if self == .nwt150Pro2025 { return 608 }
          if self == .ufr150vvl { return 384 }
-+        if self == .symHusky150 || self == .symHusky300 { return 352 }
++        if self == .symHusky150 { return 352 }
++        if self == .symHusky300 { return 704 }
          if self == .kove800XHard { return 800 }
          if self == .shouqu5JPEG { return 480 }
          if let shouquVideoSize { return shouquVideoSize.height }
-@@ -151,6 +155,7 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -151,6 +157,7 @@ enum MotorcycleProfile: String, CaseIterable {
      var defaultAddress: String {
          if [.benelli552X2024Test2, .benelli552X2025, .benelli552X2026].contains(self) { return "192.168.0.1" }
          if self == .zontes150D || self == .sundiroNS125LA || self == .kove450RRManIsland2 || self == .kove800XHard { return "192.168.13.1" }
@@ -44,25 +179,26 @@ index 5b90d64..c8de433 100644
          if self == .zongshenRT150E { return "" }
          return transport == .yunmo ? "192.168.4.1" : ""
      }
-@@ -160,6 +165,7 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -160,6 +167,8 @@ enum MotorcycleProfile: String, CaseIterable {
          if self == .shouqu62 { return "H.264 · TCP 10920" }
          if self == .shouqu5JPEG { return "JPEG · TCP 10710" }
          if shouquVideoSize != nil { return CWL("H.264 · 跟随仪表尺寸") }
-+        if self == .symHusky150 || self == .symHusky300 { return CWL("EasyConn · H.264 · 800×352 · 20 FPS · 实验") }
++        if self == .symHusky150 { return CWL("EasyConn · H.264 · 800×352 · 20 FPS · 1.5Mbps") }
++        if self == .symHusky300 { return CWL("EasyConn · H.264 · 1600×704 超采样 → 800×352 · 30 FPS · 4Mbps") }
          if self == .kove650 { return "ITY · H.264 · 1280×640 · 25 FPS" }
          switch transport {
          case .kove800XEY: return "592×800 · H.264 · 30 FPS"
-@@ -203,6 +209,9 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -203,6 +212,9 @@ enum MotorcycleProfile: String, CaseIterable {
          if self == .voge250RR {
              return CWL("在仪表的手机互联页面选择苹果模式。在 iPhone「设置 → 无线局域网」加入仪表显示的 Wi-Fi，然后发送测试图案，或启动本机 CarPlay。仪表 IP 可留空自动查找。声音走 iPhone 或蓝牙。")
          }
 +        if self == .symHusky150 || self == .symHusky300 {
-+            return CWL("加入车机热点 EASYCONN_5G-xxxx（默认密码 12345678），在『当前输出』选择本档位并点『使用当前 Wi-Fi 热点（AP）』，退出原厂 App 后启动 CarPlay。媒体/视频端口 10921/10920（150、300 实车均由此回连）；两档仅官方包名不同。")
++            return CWL("加入车机热点 EASYCONN_5G-xxxx（默认密码 12345678），在『当前输出』选择本档位并点『使用当前 Wi-Fi 热点（AP）』，退出原厂 App 后启动 CarPlay。媒体/视频端口 10921/10920（150、300 实车均由此回连）；300 以 1600×704 超采样缩到车机协商的 800×352。")
 +        }
          var text = self == .shouqu ? CWL("首驱 480×208 已收到实车投屏成功反馈。先让 iPhone 加入仪表 Wi-Fi，启动仪表互联页面，再在这里启动 CarPlay。声音沿用 iPhone 或蓝牙。") : CWL("此车型尚未通过 CarWithin 实车验证。先让 iPhone 加入仪表 Wi-Fi，启动仪表互联页面，再在这里启动 CarPlay。声音沿用 iPhone 或蓝牙。")
          if self == .kove625X {
              return CWL("已收到凯越 625X 实车出画反馈。先打开仪表互联页面，让 iPhone 加入仪表 Wi-Fi，再启动 CarPlay。")
-@@ -289,6 +298,19 @@ enum MotorcycleProfile: String, CaseIterable {
+@@ -289,6 +301,22 @@ enum MotorcycleProfile: String, CaseIterable {
              return .init(width: 800, height: 480, fps: 24, bitrate: 4_194_304,
                           label: title, discoversEasyConn: true, pxcVariant: .ns125la)
          }
@@ -73,9 +209,12 @@ index 5b90d64..c8de433 100644
 +                         packageOverride: "net.easyconn.carman.motofun")
 +        }
 +        if self == .symHusky300 {
-+            // 300 与 150 用同一套已验证参数（端口 10921/10920），仅官方包名
-+            // com.yunpiansong.motofun 不同；画布/码率不再单独改动。
-+            return .init(width: 800, height: 352, fps: 20, bitrate: 1_500_000,
++            // 300 与 150 共用已验证的端口与包名之外的协议（10921/10920），
++            // 但 800×352 直接渲染会被 CarPlay 判定为小屏导致图标挤压、放大发糊；
++            // 改用 2 倍整数超采样 1600×704（与 800×352 同宽高比），由 fittedImage
++            // 通过 vImage 精确缩到车机协商的 800×352。帧率对齐车机 reference=30，
++            // 码率同实测清晰的 NS150GX。
++            return .init(width: 1600, height: 704, fps: 30, bitrate: 4_000_000,
 +                         label: title, discoversEasyConn: true, pxcVariant: .symHusky300,
 +                         packageOverride: "com.yunpiansong.motofun")
 +        }
@@ -195,7 +334,7 @@ index 1481ca5..0daf062 100644
              (CWL("台铃"), [.tailing, .tailingSeven]),
              (CWL("极核"), [.zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .zeehoAE6, .zeehoAE3]),
 diff --git a/Tools/MotorcycleProtocolSmoke.swift b/Tools/MotorcycleProtocolSmoke.swift
-index 7add58d..16ee339 100644
+index 7add58d..339a94b 100644
 --- a/Tools/MotorcycleProtocolSmoke.swift
 +++ b/Tools/MotorcycleProtocolSmoke.swift
 @@ -11,7 +11,15 @@ private final class Box<T>: @unchecked Sendable {
@@ -224,7 +363,7 @@ index 7add58d..16ee339 100644
              (.yunmo, [.kove625X, .moriniXCape1200]),
              (.thinkerRide, [.kove450Rally, .kove800X, .kove450R]),
              (.shouqu, [.shouqu, .shouqu5, .shouqu62, .shouqu5JPEG]),
-@@ -132,9 +140,25 @@ final class ThinkerRideBLE {
+@@ -132,9 +140,28 @@ final class ThinkerRideBLE {
          }
          let rt150e = MotorcycleProfile.zongshenRT150E.pxcProfile
          try expect(rt150e.width == 480 && rt150e.height == 720 && rt150e.fps == 24 && rt150e.pxcVariant == .ns125la && rt150e.packageOverride == "net.easyconn.carman.easyride", "RT150E portrait PXC settings")
@@ -245,18 +384,21 @@ index 7add58d..16ee339 100644
 +                   && PxcConnection.Variant.symHusky300.reverseMediaPorts.video == 10920,
 +                   "Husky 150/300 share the CarWithin-verified 10921/10920 ports")
 +        try expect(MotorcycleProfile.symHusky150.width == 800 && MotorcycleProfile.symHusky150.height == 352
-+                   && MotorcycleProfile.symHusky300.width == 800 && MotorcycleProfile.symHusky300.height == 352
-+                   && MotorcycleProfile.symHusky300.pxcProfile.fps == 20
-+                   && MotorcycleProfile.symHusky300.pxcProfile.bitrate == 1_500_000,
-+                   "Husky 150/300 keep the fork-verified 800x352 / 20fps / 1.5Mbps output")
++                   && MotorcycleProfile.symHusky150.pxcProfile.fps == 20
++                   && MotorcycleProfile.symHusky150.pxcProfile.bitrate == 1_500_000,
++                   "Husky 150 keeps the fork-verified 800x352 / 20fps / 1.5Mbps output")
++        try expect(MotorcycleProfile.symHusky300.width == 1600 && MotorcycleProfile.symHusky300.height == 704
++                   && MotorcycleProfile.symHusky300.pxcProfile.fps == 30
++                   && MotorcycleProfile.symHusky300.pxcProfile.bitrate == 4_000_000,
++                   "Husky 300 renders at 1600x704 supersampling and outputs 800x352 / 30fps / 4Mbps")
          try expect(MotorcycleProfile.cfmoto700MT.autoStartPxcProfile != nil
                     && MotorcycleProfile.benelli552X2025.autoStartPxcProfile == nil
                     && MotorcycleProfile.kove450RR.autoStartPxcProfile == nil,
 diff --git a/android/app/src/main/java/com/example/carwithin/InstrumentOutput.kt b/android/app/src/main/java/com/example/carwithin/InstrumentOutput.kt
-index 18f3e0d..14860cd 100644
+index 18f3e0d..88232b0 100644
 --- a/android/app/src/main/java/com/example/carwithin/InstrumentOutput.kt
 +++ b/android/app/src/main/java/com/example/carwithin/InstrumentOutput.kt
-@@ -71,7 +71,14 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
+@@ -71,7 +71,16 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
      VOGE_SR250GT("无极 SR250GT 二代 Pro 7 寸（实验）",
          StreamProfile.easyConn(1024, 608, 30, 3500000, StreamProfile.Transport.VOGE_SR250GT_TCP)),
      ZXMOTO_500RR_2025("张雪 500RR 25 款（实验）", StreamProfile.zxmoto500rrProfile()),
@@ -266,13 +408,15 @@ index 18f3e0d..14860cd 100644
 +    // 避免 800×352 直接渲染导致的图标挤压与模糊。码率/帧率同为 4Mbps/30fps。
 +    SYM_HUSKY_150("Husky 150",
 +        StreamProfile.easyConn(800, 352, 20, 1500000, StreamProfile.Transport.SYM_HUSKY_TCP)),
-+    // 300 与 150 共用已实测参数（端口 10921/10920）；仅官方包名不同。
++    // 300 与 150 共用端口 10921/10920；仅官方包名不同。
++    // 源画布用 2 倍整数超采样 1600×704（与车机协商的 800×352 同宽高比），
++    // 帧率对齐车机 reference=30；150 保持已验证的 800×352/20fps/1.5M 不动。
 +    SYM_HUSKY_300("Husky ADV 300",
-+        StreamProfile.easyConn(800, 352, 20, 1500000, StreamProfile.Transport.SYM_HUSKY_300_TCP));
++        StreamProfile.easyConn(1600, 704, 30, 4000000, StreamProfile.Transport.SYM_HUSKY_300_TCP));
  
      val isInstrument get() = profile != null
      val isShouqu get() = this == SHOUQU_43 || this == SHOUQU_FIVE || this == SHOUQU_FIVE_JPEG || this == SHOUQU_62
-@@ -79,13 +86,15 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
+@@ -79,13 +88,15 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
      val usesThinkerRide get() = profile?.transport() == StreamProfile.Transport.THINKERRIDE_TCP
      val usesEasyConnBle get() = profile?.easyConnBle() == true
      val is500rr get() = profile?.zxmoto500rr() == true
@@ -289,7 +433,7 @@ index 18f3e0d..14860cd 100644
          else -> null
      }
  
-@@ -115,6 +124,7 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
+@@ -115,6 +126,7 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
          BENELLI_TRK, BENELLI_552X_2024, VOGE_DS800X, VOGE_SR150C, ZONTES_150D, ZONTES_368E, ZONTES_368G, ZONTES_703RR, QJ_SRT550, KOVE_450RR_HP, KOVE_450RR_MAN_ISLAND_1, KOVE_450R_2024 -> false
          ZXMOTO_820R -> name?.matches(Regex("(?i)(?:iteAP|ZXMOTO-[A-Za-z0-9-]+)")) == true
          HAOJUE_UFR150_VVL, QJ_SAI_600_RS, KOVE_800X_TRAVEL_2023 -> false
@@ -297,7 +441,7 @@ index 18f3e0d..14860cd 100644
          BROWSER, WUYANG_NWT150_PRO_2025 -> false
          else -> DeviceCatalog.ninebotCandidate(name)
      }
-@@ -191,16 +201,21 @@ internal class VideoPreview {
+@@ -191,16 +203,21 @@ internal class VideoPreview {
          }
      }
  
@@ -321,7 +465,7 @@ index 18f3e0d..14860cd 100644
                  val displayArea = displayArea.bounded(canvas.width, canvas.height)
                  val usableWidth = canvas.width - displayArea.left - displayArea.right
                  val usableHeight = canvas.height - displayArea.top - displayArea.bottom
-@@ -215,16 +230,111 @@ internal class VideoPreview {
+@@ -215,16 +232,111 @@ internal class VideoPreview {
                      drawBatteryCard(canvas, cardPaint, it, displayArea.left.toFloat(), displayArea.top.toFloat(),
                          usableWidth.toFloat(), usableHeight.toFloat())
                  }
@@ -434,7 +578,7 @@ index 18f3e0d..14860cd 100644
          }
          override fun freshFrame() = fresh
          override fun observeFrames(listener: Runnable?): Boolean = synchronized(this@VideoPreview) {
-@@ -250,7 +360,7 @@ internal class InstrumentOutput(
+@@ -250,7 +362,7 @@ internal class InstrumentOutput(
      onAcknowledged: (Long) -> Unit,
      onTransportLost: (String) -> Unit,
  ) {
