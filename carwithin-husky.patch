@@ -300,7 +300,7 @@ index 177efc4..007abc2 100644
          if variant == .zontes150D {
              condition.lock()
 diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
-index 1481ca5..0daf062 100644
+index 1481ca5..b14e1b2 100644
 --- a/App/ReceiverViewController.swift
 +++ b/App/ReceiverViewController.swift
 @@ -389,10 +389,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
@@ -325,7 +325,90 @@ index 1481ca5..0daf062 100644
              default: return nil
              }
          }
-@@ -3155,6 +3158,7 @@ extension ReceiverViewController {
+@@ -601,6 +604,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     /// The session survives backgrounding through PiP or the silent keep-alive audio.
+     private var canRunInBackground: Bool { keepAlive.isRunning || pictureInPicture.canKeepSessionInBackground }
+     private let fullscreenButton = UIButton(type: .system)
++    private let blackoutButton = UIButton(type: .system)
++    private var blackoutView: UIView?
++    private var brightnessBeforeBlackout: CGFloat?
+     private let videoActions = UIStackView()
+     private let passwordStatus = StatusLabel()
+     private var videoHeight: NSLayoutConstraint!
+@@ -1113,6 +1119,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         fullscreenButton.isHidden = false; pictureInPictureButton.isHidden = false
+         videoActions.tag = 8801
+         stack.addArrangedSubview(videoActions)
++        // 锁屏后 iOS 会暂停本机 CarPlay 画面源；不按电源键，改用黑屏覆盖层保持前台出帧。
++        blackoutButton.configuration = .bordered()
++        blackoutButton.setTitle(CWL("黑屏保活（不锁屏）"), for: .normal)
++        blackoutButton.setImage(UIImage(systemName: "moon.fill"), for: .normal)
++        blackoutButton.addTarget(self, action: #selector(enterBlackout), for: .touchUpInside)
++        blackoutButton.isHidden = true
++        stack.addArrangedSubview(blackoutButton)
+         hondaMirrorButton.configuration = .bordered()
+         hondaMirrorButton.setTitle(CWL("恢复仪表投屏页"), for: .normal)
+         hondaMirrorButton.addTarget(self, action: #selector(restoreHondaMirror), for: .touchUpInside)
+@@ -1202,6 +1215,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                     self.networkStartupTask?.cancel()
+                     self.networkStartupTask = nil
+                     self.videoActions.isHidden = false; self.controlBar.isHidden = false
++                    self.blackoutButton.isHidden = false
+                     self.hondaMirrorButton.isHidden = self.outputMode != .sundiroNS125LA
+                     self.pictureInPictureButton.isHidden = self.pausesLocalPreviewWhenInactive
+                     self.log(CWL("视频已送入本机显示层"))
+@@ -2675,7 +2689,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             self.inlineVideoContainer.isHidden = true
+         }
+         skippedLocalVideo = false
++        exitBlackout()
+         videoActions.isHidden = true; controlBar.isHidden = true
++        blackoutButton.isHidden = true
+         hondaMirrorButton.isHidden = true
+         hondaMirrorButton.isEnabled = true
+         hondaMirrorButton.setTitle(CWL("恢复仪表投屏页"), for: .normal)
+@@ -2889,6 +2905,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         carLifeAddressField.isEnabled = value
+         carLinkHeadUnitAddressField.isEnabled = value
+     }
++    @objc private func enterBlackout() {
++        guard running, blackoutView == nil, let window = view.window else { return }
++        view.endEditing(true)
++        brightnessBeforeBlackout = UIScreen.main.brightness
++        UIScreen.main.brightness = 0
++        let overlay = UIView(frame: window.bounds)
++        overlay.backgroundColor = .black
++        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        overlay.isUserInteractionEnabled = true
++        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(exitBlackout))
++        doubleTap.numberOfTapsRequired = 2
++        overlay.addGestureRecognizer(doubleTap)
++        window.addSubview(overlay)
++        blackoutView = overlay
++        log(CWL("已进入黑屏保活：屏幕保持点亮、不锁屏，双击屏幕退出"))
++    }
++    @objc private func exitBlackout() {
++        guard blackoutView != nil || brightnessBeforeBlackout != nil else { return }
++        blackoutView?.removeFromSuperview(); blackoutView = nil
++        if let brightness = brightnessBeforeBlackout {
++            UIScreen.main.brightness = brightness
++            brightnessBeforeBlackout = nil
++        }
++        log(CWL("已退出黑屏保活"))
++    }
+     @objc private func willResignActive() {
+         guard running else { return }
+         // Normally already running; retry if foreground activation failed.
+@@ -2906,6 +2947,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         pictureInPicture.awaitAutomaticStart()
+     }
+     @objc private func becameActive() {
++        // 黑屏保活期间若按了电源键锁屏，解锁后自动退出黑屏，恢复亮度与界面。
++        exitBlackout()
+         refreshNetworkAddresses()
+         refreshProjectionActivity()
+         runPendingProjectionCommand()
+@@ -3155,6 +3198,7 @@ extension ReceiverViewController {
      /// settings pages; the rest of this controller reads them directly.
      fileprivate func configureSettingsControls() {
          let brands: [(String, [HeadUnitOutput])] = [
