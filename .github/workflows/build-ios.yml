@@ -14,7 +14,7 @@ concurrency:
 
 env:
   UPSTREAM_REF: 98a21ab9288b5f5bec28f3d5be730fecdfe8bb3a
-  PATCH_SHA256: 35f7ffd605805e260d87cd72cf12a27afa5874a67f36ab2f4775e47a178c614f
+  PATCH_SHA256: fd173d8261234a5f70db0082bf4d269f151d7ea4cb177a03d0373bbeaede26bb
   MFI_SOURCE_IPA: https://github.com/xmz28/CarWithin/releases/download/v1.0.10/CarWithin-1.0.10-unsigned.ipa
 
 jobs:
